@@ -1,0 +1,59 @@
+name: Deploy to GitHub Pages (+ PR Preview)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+  workflow_dispatch:
+
+permissions:
+  contents: write        # gh-pages 브랜치에 push
+  pull-requests: write   # PR에 프리뷰 URL 댓글
+
+concurrency:
+  group: gh-pages        # gh-pages 동시 쓰기 방지
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        if: github.event.action != 'closed'
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install & Build
+        if: github.event.action != 'closed'
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+        env:
+          VITE_COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          VITE_BUILD_TIME: ${{ github.event.head_commit.timestamp || github.event.pull_request.updated_at }}
+
+      # main push → 사이트 루트에 Production 배포
+      - name: Deploy Production
+        if: github.event_name != 'pull_request'
+        uses: JamesIves/github-pages-deploy-action@v4
+        with:
+          folder: frontend/dist
+          branch: gh-pages
+          clean-exclude: pr-preview/   # 열려 있는 PR 프리뷰는 지우지 않음
+          force: false
+
+      # PR → /pr-preview/pr-<번호>/ 에 배포, PR이 닫히면 자동 삭제
+      - name: Deploy PR Preview
+        if: github.event_name == 'pull_request'
+        uses: rossjrw/pr-preview-action@v1
+        with:
+          source-dir: frontend/dist
+          preview-branch: gh-pages
+          umbrella-dir: pr-preview
+          action: auto
