@@ -1,0 +1,112 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches: [main]
+    paths: ['backend/**', '.github/workflows/deploy-cloud-run.yml']
+  workflow_dispatch:
+    inputs:
+      simulate_failure:
+        description: '헬스체크를 일부러 실패시켜 롤백 테스트'
+        type: boolean
+        default: false
+
+env:
+  PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+  REGION: us-central1
+  SERVICE_NAME: oss-week10-api
+  IMAGE: us-central1-docker.pkg.dev/${{ secrets.GCP_PROJECT_ID }}/oss-week10/oss-week10-api:${{ github.sha }}
+
+concurrency: cloud-run-production
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER }}
+          service_account: ${{ secrets.WIF_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build & Push to Artifact Registry
+        run: |
+          gcloud auth configure-docker ${REGION}-docker.pkg.dev --quiet
+          docker build --build-arg APP_VERSION=${GITHUB_SHA} -t "$IMAGE" ./backend
+          docker push "$IMAGE"
+
+      - name: Record current revision
+        id: current
+        run: |
+          PREV=$(gcloud run services describe $SERVICE_NAME --region $REGION --format=json 2>/dev/null \
+            | jq -r '.status.traffic[]? | select(.percent==100) | .revisionName' | head -n1)
+          echo "prev=$PREV" >> $GITHUB_OUTPUT
+          echo "현재 운영 리비전: ${PREV:-없음 (첫 배포)}"
+
+      - name: Deploy new revision
+        id: deploy
+        run: |
+          SIM=false
+          if [ "${{ inputs.simulate_failure }}" = "true" ]; then
+            SIM=true
+            echo "⚠️ 장애 시뮬레이션: SIMULATE_UNHEALTHY=true 로 배포"
+          fi
+          if [ -z "${{ steps.current.outputs.prev }}" ]; then
+            gcloud run deploy $SERVICE_NAME --image "$IMAGE" --region $REGION \
+              --allow-unauthenticated --set-env-vars SIMULATE_UNHEALTHY=$SIM --quiet
+          else
+            gcloud run deploy $SERVICE_NAME --image "$IMAGE" --region $REGION \
+              --no-traffic --tag candidate --set-env-vars SIMULATE_UNHEALTHY=$SIM --quiet
+          fi
+
+      - name: Health Check (new revision)
+        id: health
+        run: |
+          DESC=$(gcloud run services describe $SERVICE_NAME --region $REGION --format=json)
+          URL=$(echo "$DESC" | jq -r '.status.traffic[]? | select(.tag=="candidate") | .url' | head -n1)
+          if [ -z "$URL" ]; then URL=$(echo "$DESC" | jq -r '.status.url'); fi
+          echo "검사 대상: $URL/health"
+          for i in $(seq 1 10); do
+            if RESP=$(curl -fsS "$URL/health"); then
+              echo "✅ 새 리비전 정상: $RESP"; exit 0
+            fi
+            echo "health check 대기 ($i/10)"; sleep 3
+          done
+          echo "❌ 새 리비전 헬스체크 실패"; curl -sS "$URL/health" || true; exit 1
+
+      - name: Switch traffic to new revision
+        run: |
+          gcloud run services update-traffic $SERVICE_NAME --region $REGION --to-latest --quiet
+          gcloud run services update-traffic $SERVICE_NAME --region $REGION --remove-tags candidate --quiet || true
+          URL=$(gcloud run services describe $SERVICE_NAME --region $REGION --format='value(status.url)')
+          RESP=$(curl -fsS "$URL/health")
+          {
+            echo "## ✅ Cloud Run 배포 성공"
+            echo "- URL: $URL"
+            echo "- 이미지: \`$IMAGE\`"
+            echo "- /health: \`$RESP\`"
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: Rollback to previous revision
+        if: failure() && (steps.deploy.outcome == 'failure' || steps.health.outcome == 'failure')
+        run: |
+          PREV="${{ steps.current.outputs.prev }}"
+          if [ -z "$PREV" ]; then echo "이전 리비전 없음 → 롤백 불가 (첫 배포)"; exit 1; fi
+          gcloud run services update-traffic $SERVICE_NAME --region $REGION --to-revisions "$PREV=100" --quiet
+          gcloud run services update-traffic $SERVICE_NAME --region $REGION --remove-tags candidate --quiet || true
+          URL=$(gcloud run services describe $SERVICE_NAME --region $REGION --format='value(status.url)')
+          RESP=$(curl -fsS "$URL/health")
+          echo "↩️ 롤백 완료: $PREV / $RESP"
+          {
+            echo "## ↩️ 배포 실패 → 롤백 완료"
+            echo "- 실패한 이미지: \`$IMAGE\`"
+            echo "- 트래픽 100% 유지 리비전: \`$PREV\`"
+            echo "- /health: \`$RESP\`"
+          } >> $GITHUB_STEP_SUMMARY

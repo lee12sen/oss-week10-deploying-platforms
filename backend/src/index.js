@@ -23,6 +23,9 @@ app.get('/', (req, res) => {
 
 // Liveness: 프로세스가 살아 있는지 (DB와 무관)
 app.get('/health', (req, res) => {
+  if (process.env.SIMULATE_UNHEALTHY === 'true') {
+    return res.status(503).json({ status: 'unhealthy', reason: 'simulated', version: VERSION });
+  }
   res.json({ status: 'ok', version: VERSION, uptime: Math.round(process.uptime()) });
 });
 
