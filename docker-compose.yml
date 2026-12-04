@@ -1,0 +1,31 @@
+services:
+  app:
+    build:
+      context: ./backend
+      args:
+        APP_VERSION: local
+    ports:
+      - "8080:8080"
+    environment:
+      DATABASE_URL: postgres://app:${POSTGRES_PASSWORD:-app}@db:5432/app
+    depends_on:
+      db:
+        condition: service_healthy   # DB 헬스체크가 통과해야 app 시작
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}
+      POSTGRES_DB: app
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # 컨테이너를 지워도 데이터 유지
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d app"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
